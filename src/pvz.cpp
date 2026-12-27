@@ -211,6 +211,14 @@ bool PvZ::GameOn()
     return on;
 }
 
+bool PvZ::IsForeground()
+{
+    if (hwnd == nullptr)
+        return false;
+
+    return GetForegroundWindow() == hwnd;
+}
+
 void PvZ::asm_code_inject()
 {
     WriteMemory<byte>(0xfe, 0x00552014);
@@ -504,11 +512,42 @@ void PvZ::LockIZE(bool on, int mode)
 
 void PvZ::JumpLevel(int level)
 {
-    if (GameOn() && (GameUI() == 2 || GameUI() == 3))
+    if (level < 0)
+        return;
+
+    if (!GameOn())
+        return;
+
+    int mode = GameMode();
+
+    // 生存模式 / 无尽模式: 输入的是已完成的面旗数, 直接写关卡进度
+    if (mode == 60 || mode == 70 || (mode >= 11 && mode <= 15))
     {
-        int mode = GameMode();
-        if (mode == 60 || mode == 70 || (mode >= 11 && mode <= 15))
+        if (GameUI() == 2 || GameUI() == 3)
             WriteMemory<int>(level, 0x6a9ec0, 0x768, 0x160, 0x6c);
+        return;
+    }
+
+    if (GameUI() != 2 && GameUI() != 3)
+        return;
+
+    // 冒险模式 (包括改版新增的 6-1, 6-2 ... 等关卡): 直接修改关卡索引
+    // 关卡索引 = (世界序号 - 1) * 10 + 小关序号, 例如 6-1 -> 51, 7-1 -> 61
+    WriteMemory<int>(level, 0x6a9ec0, 0x768, 0x5550); // Board::mLevel 当前关卡
+
+    if (mode == 0)
+        WriteMemory<int>(level, 0x6a9ec0, 0x82c, 0x24); // 存档中的冒险模式进度
+
+    if (ReadMemory<int>(0x6a9ec0, 0x768, 0x5550) == level)
+    {
+        if (GameUI() == 3)
+            emit ShowMessageStatusBar(tr("Level index %1 saved. Restart the level to apply.").arg(level));
+        else
+            emit ShowMessageStatusBar(tr("Level index has been set to %1.").arg(level));
+    }
+    else
+    {
+        emit ShowMessageStatusBar(tr("Failed to set level index."));
     }
 }
 
@@ -1748,6 +1787,103 @@ void PvZ::LockShovel(bool on)
             }
         }
     }
+}
+
+// 卡槽类型: 0 = 普通卡槽, 1 = 传送带
+// 1.0.0.1051 的卡槽 (SeedBank, Board+0x144) 结构:
+//   0x00 vtable  0x04 Board*  0x08 X坐标  0x0C Y坐标  0x10 宽度  0x14 高度
+//   0x18 显示标志  0x1C 传送带标志  0x20 卡槽数量  0x24 卡牌数组 (每个 0x50)
+// 卡牌内: 0x0C X坐标  0x10 Y坐标  0x14 宽度  0x18 高度  0x1C 显示标志
+//         0x34 传送带中的位置  0x38 卡槽内容  0x3C 模仿者内容
+void PvZ::SetSlotsType(int type)
+{
+    if (!GameOn() || (GameUI() != 2 && GameUI() != 3))
+        return;
+
+    auto seed_bank = ReadMemory<int>(0x6a9ec0, 0x768, 0x144);
+    if (seed_bank == 0)
+        return;
+
+    bool conveyor = (type == 1);
+
+    WriteMemory<byte>(conveyor ? 1 : 0, static_cast<uintptr_t>(seed_bank) + 0x1c);
+
+    if (conveyor)
+    {
+        // 切换成传送带时清空每张卡牌在传送带上的位置, 让游戏重新把它们送上传送带
+        for (int i = 0; i < 10; i++)
+            WriteMemory<int>(0, static_cast<uintptr_t>(seed_bank) + 0x24 + i * 0x50 + 0x34);
+    }
+}
+
+// 用数字键 (1~9, 0) 选中对应的卡槽
+// 只向游戏窗口投递鼠标消息, 与手动点击卡牌的效果完全一致
+void PvZ::SelectSlot(int index)
+{
+    if (index < 0 || index >= 10)
+        return;
+
+    if (!GameOn() || GameUI() != 3)
+        return;
+
+    if (hwnd == nullptr)
+        return;
+
+    auto seed_bank = ReadMemory<int>(0x6a9ec0, 0x768, 0x144);
+    if (seed_bank == 0)
+        return;
+
+    auto packet = static_cast<uintptr_t>(seed_bank) + 0x24 + index * 0x50;
+
+    // 本关没有这个卡槽 (卡牌隐形) 时忽略
+    if (!ReadMemory<bool>(packet + 0x1c))
+        return;
+
+    int card_x = ReadMemory<int>(packet + 0x0c);
+    int card_y = ReadMemory<int>(packet + 0x10);
+    int card_width = ReadMemory<int>(packet + 0x14);
+    int card_height = ReadMemory<int>(packet + 0x18);
+
+    if (card_width <= 0 || card_height <= 0)
+        return;
+
+    RECT client_rect = {0, 0, 0, 0};
+    GetClientRect(hwnd, &client_rect);
+
+    int client_width = client_rect.right - client_rect.left;
+    int client_height = client_rect.bottom - client_rect.top;
+    if (client_width <= 0 || client_height <= 0)
+        return;
+
+    // 游戏内坐标 (800x600) 换算成窗口客户区坐标
+    int x = (card_x + card_width / 2) * client_width / 800;
+    int y = (card_y + card_height / 2) * client_height / 600;
+
+    LPARAM pos = MAKELPARAM(x, y);
+    PostMessage(hwnd, WM_MOUSEMOVE, 0, pos);
+    PostMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
+    PostMessage(hwnd, WM_LBUTTONUP, 0, pos);
+}
+
+// 按下 ` 拿起 / 放下铲子
+void PvZ::ToggleShovel()
+{
+    if (!GameOn() || (GameUI() != 2 && GameUI() != 3))
+        return;
+
+    auto cursor_offset = ReadMemory<int>(0x6a9ec0, 0x768, 0x138);
+    if (cursor_offset == 0)
+        return;
+
+    if (ReadMemory<int>(cursor_offset + 0x30) == 6) // 6 = 手持铲子
+    {
+        WriteMemory<int>(0, cursor_offset + 0x30);
+        return;
+    }
+
+    // 铲子没显示出来时先让它显示, 否则拿起来也看不见
+    WriteMemory<bool>(true, 0x6a9ec0, 0x768, 0x55f1);
+    WriteMemory<int>(6, cursor_offset + 0x30);
 }
 
 int PvZ::GetSeedType(int index)
@@ -4134,6 +4270,21 @@ void PvZ::SetFrameDuration(int time_ms)
         return;
 
     WriteMemory<int>(time_ms, 0x6a9ec0, 0x454);
+}
+
+// 游戏变速: 0.1x ~ 5x
+// 游戏内部用每帧的时长 (毫秒) 控制速度, 正常速度是 10ms 一帧
+// 所以 speed = 10 / time_ms, 例如 0.5x -> 20ms, 2x -> 5ms, 5x -> 2ms
+void PvZ::SetGameSpeed(double speed)
+{
+    if (speed <= 0)
+        return;
+
+    int time_ms = static_cast<int>(10.0 / speed + 0.5);
+    if (time_ms < 1)
+        time_ms = 1;
+
+    SetFrameDuration(time_ms);
 }
 
 // Status
