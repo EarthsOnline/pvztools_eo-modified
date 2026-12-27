@@ -105,6 +105,7 @@ class PvZ : public QObject, public Process, public Code
     void FindPvZ();
     void GameWindowTopMost();
     bool GameOn();
+    bool IsForeground();
     void asm_code_inject();
     int GameMode();
     int GameUI();
@@ -186,6 +187,9 @@ class PvZ : public QObject, public Process, public Code
     void HideSlots(bool);
     void ShowShovel(bool);
     void LockShovel(bool);
+    void SetSlotsType(int);
+    void SelectSlot(int);
+    void ToggleShovel();
     int GetSeedType(int);
     void SetSeedType(int, int, bool);
     bool GetSeedVisible(int);
@@ -276,6 +280,7 @@ class PvZ : public QObject, public Process, public Code
     void DebugMode(int);
     int GetFrameDuration();
     void SetFrameDuration(int);
+    void SetGameSpeed(double);
     // Status
     std::array<int, 12> GetStatus();
     // Target Map
